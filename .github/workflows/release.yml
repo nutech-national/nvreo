@@ -54,7 +54,7 @@ jobs:
           cat "dist/$ASSET.sha256"
           ldd "dist/$ASSET"
 
-      - name: It runs (no arguments: usage, exit 2)
+      - name: It runs (with no arguments it prints its usage and exits 2)
         run: |
           set +e
           "dist/$ASSET" </dev/null 2>usage.txt
