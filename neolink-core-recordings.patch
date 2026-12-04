@@ -1,0 +1,265 @@
+diff --git a/crates/core/src/bc/de.rs b/crates/core/src/bc/de.rs
+index 182bcc7..d4cee84 100644
+--- a/crates/core/src/bc/de.rs
++++ b/crates/core/src/bc/de.rs
+@@ -181,15 +181,24 @@ fn bc_modern_msg<'a>(
+         if context.in_bin_mode.contains(&(header.msg_num)) || in_binary {
+             payload = match (context.get_encrypted(), encrypted_len) {
+                 (EncryptionProtocol::FullAes { .. }, Some(encrypted_len)) => {
+-                    // if if context.debug {
+-                    //     log::trace!("Binary: {:X?}", &processed_payload_buf[0..30]);
+-                    // }
+-                    Some(BcPayloads::Binary(
+-                        processed_payload_buf[0..(encrypted_len as usize)].to_vec(),
+-                    ))
++                    // Only the first `encryptLen` bytes are encrypted; what follows is sent in the clear and
++                    // belongs to the payload too (nvreo: a downloaded recording's frames arrive this way;
++                    // upstream cut the payload at encryptLen).
++                    let split = (encrypted_len as usize).min(payload_buf.len());
++                    let mut data = processed_payload_buf[0..split].to_vec();
++                    data.extend_from_slice(&payload_buf[split..]);
++                    Some(BcPayloads::Binary(data))
+                 }
+                 _ => Some(BcPayloads::Binary(payload_buf.to_vec())),
+             };
++        } else if super::model::is_raw_msg(header.msg_id) {
++            // nvreo: the recording messages. XML comes back as it is; a media chunk that arrives without
++            // its "binary" extension is passed on untouched.
++            payload = if processed_payload_buf.starts_with(b"<?xml") {
++                Some(BcPayloads::Raw(processed_payload_buf))
++            } else {
++                Some(BcPayloads::Binary(payload_buf.to_vec()))
++            };
+         } else {
+             if context.debug {
+                 println!(
+diff --git a/crates/core/src/bc/model.rs b/crates/core/src/bc/model.rs
+index a1e1cf2..58c0b02 100644
+--- a/crates/core/src/bc/model.rs
++++ b/crates/core/src/bc/model.rs
+@@ -105,6 +105,24 @@ pub const MSG_ID_SET_ZOOM_FOCUS: u32 = 295;
+ /// Get the floodlight task xml
+ pub const MSG_ID_FLOODLIGHT_TASKS_READ: u32 = 438;
+ 
++/// Days that have recordings on the SD card (nvreo)
++pub const MSG_ID_REC_DAYS: u32 = 142;
++/// Open a search of the recorded files (nvreo)
++pub const MSG_ID_REC_FILES_OPEN: u32 = 14;
++/// The next page of a file search (nvreo)
++pub const MSG_ID_REC_FILES_NEXT: u32 = 15;
++/// Close a file search (nvreo)
++pub const MSG_ID_REC_FILES_CLOSE: u32 = 16;
++/// Download a time range of a recording as a media stream (nvreo)
++pub const MSG_ID_REC_DOWNLOAD: u32 = 143;
++/// Stop a download (nvreo)
++pub const MSG_ID_REC_DOWNLOAD_STOP: u32 = 144;
++
++/// Messages whose XML is passed through untyped (nvreo)
++pub(crate) fn is_raw_msg(msg_id: u32) -> bool {
++    matches!(msg_id, 5 | 7 | 8 | 13 | 14 | 15 | 16 | 123 | 142 | 143 | 144)
++}
++
+ /// An empty password in legacy format
+ pub const EMPTY_LEGACY_PASSWORD: &str =
+     "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+diff --git a/crates/core/src/bc/ser.rs b/crates/core/src/bc/ser.rs
+index 14aa5f3..fd2ac9b 100644
+--- a/crates/core/src/bc/ser.rs
++++ b/crates/core/src/bc/ser.rs
+@@ -97,6 +97,7 @@ fn bc_payload<W: Write>(
+             encryption_protocol.encrypt(enc_offset, &xml_bytes)
+         }
+         BcPayloads::Binary(x) => x.to_owned(),
++        BcPayloads::Raw(x) => encryption_protocol.encrypt(enc_offset, x),
+     };
+     slice(payload_bytes)
+ }
+diff --git a/crates/core/src/bc/xml.rs b/crates/core/src/bc/xml.rs
+index 16048f5..deeb1d0 100644
+--- a/crates/core/src/bc/xml.rs
++++ b/crates/core/src/bc/xml.rs
+@@ -15,6 +15,9 @@ pub enum BcPayloads {
+     /// Binary payloads are received from the camera for streams and sent to the camera
+     /// for talk-back and firmware updates
+     Binary(Vec<u8>),
++    /// XML this library has no types for (nvreo: the SD-card recording messages): sent encrypted as given,
++    /// received decrypted as bytes
++    Raw(Vec<u8>),
+ }
+ 
+ /// The top level BC Xml
+diff --git a/crates/core/src/bc_protocol.rs b/crates/core/src/bc_protocol.rs
+index b3ad9d9..8f036e4 100644
+--- a/crates/core/src/bc_protocol.rs
++++ b/crates/core/src/bc_protocol.rs
+@@ -30,6 +30,7 @@ mod pirstate;
+ mod ptz;
+ mod pushinfo;
+ mod reboot;
++mod recordings;
+ mod resolution;
+ mod services;
+ mod siren;
+diff --git a/crates/core/src/bc_protocol/recordings.rs b/crates/core/src/bc_protocol/recordings.rs
+new file mode 100644
+index 0000000..c4d3884
+--- /dev/null
++++ b/crates/core/src/bc_protocol/recordings.rs
+@@ -0,0 +1,157 @@
++//! Recordings on the camera's SD card. Not in upstream neolink: added for nvreo.
++//!
++//! The requests are XML this library has no types for, so they go out and come back as bytes
++//! (`BcPayloads::Raw`); the caller writes and reads the XML.
++use super::{BcCamera, Result};
++use crate::bc::{model::*, xml::Extension};
++use crate::bcmedia::{codex::BcMediaCodex, model::BcMedia};
++use bytes::BytesMut;
++use tokio::sync::mpsc::Sender;
++use tokio::sync::oneshot;
++use tokio::time::{timeout, Duration};
++use tokio_util::codec::Decoder;
++
++/// How long one reply from the camera is waited for (a request takes about a second over a cellular relay)
++const REPLY: Duration = Duration::from_secs(20);
++/// How long the reader of a download may leave a frame waiting before the download is given up
++const READER: Duration = Duration::from_secs(5);
++
++impl BcCamera {
++    fn raw_msg(&self, msg_id: u32, msg_num: u16, body: Option<Vec<u8>>) -> Bc {
++        Bc::new(
++            BcMeta {
++                msg_id,
++                channel_id: self.channel_id,
++                msg_num,
++                stream_type: 0,
++                response_code: 0,
++                class: 0x6414,
++            },
++            Some(Extension {
++                channel_id: Some(self.channel_id),
++                ..Default::default()
++            }),
++            body.map(BcPayloads::Raw),
++        )
++    }
++
++    /// One request, one reply: the reply's response code (200 = ok) and its XML, if it has one. A camera that
++    /// does not answer in 20 s is code 0.
++    pub async fn raw_request(&self, msg_id: u32, body: Option<Vec<u8>>) -> Result<(u16, Option<Vec<u8>>)> {
++        let connection = self.get_connection();
++        let msg_num = self.new_message_num();
++        let mut sub = connection.subscribe(msg_id, msg_num).await?;
++        sub.send(self.raw_msg(msg_id, msg_num, body)).await?;
++        let Ok(reply) = timeout(REPLY, sub.recv()).await else {
++            return Ok((0, None));
++        };
++        let reply = reply?;
++        let xml = match reply.body {
++            BcBody::ModernMsg(ModernMsg {
++                payload: Some(BcPayloads::Raw(xml)),
++                ..
++            }) => Some(xml),
++            _ => None,
++        };
++        Ok((reply.meta.response_code, xml))
++    }
++
++    /// Download a time range of a recording (`body` is the FileInfoList XML) and send what arrives to `tx`.
++    /// Returns the camera's response code: 200 when the range was sent to its end, or when `stop` fired or its
++    /// sender was dropped (the camera is then told to stop), anything else when the camera refused; 0 when the
++    /// camera went quiet for 20 s or the reader of `tx` left a frame waiting 5 s (the camera is told to stop).
++    /// It never waits without a limit: an unread subscription holds up every other message of the connection.
++    pub async fn download_recording(&self, body: Vec<u8>, tx: Sender<BcMedia>, mut stop: oneshot::Receiver<()>) -> Result<u16> {
++        let connection = self.get_connection();
++        let msg_num = self.new_message_num();
++        let mut sub = connection.subscribe(MSG_ID_REC_DOWNLOAD, msg_num).await?;
++        sub.send(self.raw_msg(MSG_ID_REC_DOWNLOAD, msg_num, Some(body))).await?;
++        let mut code = 200;
++        let mut told = false; // the camera has to be told to stop
++        let first = tokio::select! {
++            _ = &mut stop => None,
++            m = timeout(REPLY, sub.recv()) => match m {
++                Ok(m) => Some(m?),
++                Err(_) => {
++                    code = 0;
++                    None
++                }
++            },
++        };
++        let Some(first) = first else {
++            // it may still start sending: stop it, and let go of the subscription first
++            drop(sub);
++            self.stop_download().await;
++            return Ok(code);
++        };
++        if first.meta.response_code != 200 {
++            return Ok(first.meta.response_code);
++        }
++        let mut codex = BcMediaCodex::new(false);
++        let mut buf = BytesMut::new();
++        let mut msg = first;
++        let mut started = false;
++        'recv: loop {
++            match msg.body {
++                BcBody::ModernMsg(ModernMsg {
++                    payload: Some(BcPayloads::Binary(data)),
++                    ..
++                }) if !data.is_empty() => {
++                    started = true;
++                    buf.extend_from_slice(&data);
++                    while let Some(media) = codex.decode(&mut buf)? {
++                        let sent = tokio::select! {
++                            _ = &mut stop => false,
++                            r = timeout(READER, tx.send(media)) => match r {
++                                Ok(Ok(())) => true,
++                                Ok(Err(_)) => false,     // the reader is gone
++                                Err(_) => {
++                                    code = 0;            // the reader is too slow
++                                    false
++                                }
++                            },
++                        };
++                        if !sent {
++                            told = true;
++                            break 'recv;
++                        }
++                    }
++                }
++                // a message with no payload after the media began is the end of the range
++                BcBody::ModernMsg(ModernMsg { payload: None, .. }) if started => break,
++                _ => {}
++            }
++            msg = tokio::select! {
++                _ = &mut stop => {
++                    told = true;
++                    break;
++                }
++                m = timeout(REPLY, sub.recv()) => match m {
++                    Ok(m) => m?,
++                    Err(_) => {
++                        code = 0;
++                        told = true;
++                        break;
++                    }
++                },
++            };
++        }
++        drop(sub); // what the camera still sends of this download is discarded, not queued
++        if told {
++            self.stop_download().await;
++        }
++        Ok(code)
++    }
++
++    /// Tell the camera to stop the download it is sending. Waits at most 2 s for its answer.
++    async fn stop_download(&self) {
++        let connection = self.get_connection();
++        let num = self.new_message_num();
++        let _ = timeout(Duration::from_secs(2), async {
++            let mut sub = connection.subscribe(MSG_ID_REC_DOWNLOAD_STOP, num).await?;
++            sub.send(self.raw_msg(MSG_ID_REC_DOWNLOAD_STOP, num, None)).await?;
++            sub.recv().await
++        })
++        .await;
++    }
++}

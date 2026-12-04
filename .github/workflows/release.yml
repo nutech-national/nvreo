@@ -41,7 +41,7 @@ jobs:
 
       - name: Build (release, patched neolink_core)
         run: |
-          NVREO_TARGET="$RUNNER_TEMP/build" ./build.sh patched
+          NVREO_TARGET="$RUNNER_TEMP/build" ./build.sh patched test
           git diff --exit-code -- nvreo/Cargo.lock || { echo "the build changed Cargo.lock: commit the lock it needs" >&2; exit 1; }
 
       - name: Strip, checksum
@@ -71,4 +71,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" "dist/$ASSET" "dist/$ASSET.sha256" \
             --repo "$GITHUB_REPOSITORY" --title "nvreo $GITHUB_REF_NAME" \
-            --notes "Linux x86_64 (glibc, built on Ubuntu 24.04), stripped. sha256: $(cut -d' ' -f1 "dist/$ASSET.sha256"). Source: this tag (AGPL-3.0-or-later); it links neolink_core at the commit pinned in build.sh with neolink-core-idle.patch applied."
+            --notes "Linux x86_64 (glibc, built on Ubuntu 24.04), stripped. sha256: $(cut -d' ' -f1 "dist/$ASSET.sha256"). Source: this tag (AGPL-3.0-or-later); it links neolink_core at the commit pinned in build.sh with the two patches here applied."
