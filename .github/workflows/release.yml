@@ -1,0 +1,74 @@
+# Builds nvreo for Linux x86_64 (glibc, Ubuntu 24.04) with the patched neolink_core, exactly as ./build.sh patched
+# does, and on a tag v* attaches the stripped binary and its sha256 to a GitHub release.
+# The Rust toolchain is pinned; the build must leave Cargo.lock as committed (a build that would change it fails).
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write          # the release, on a tag
+    env:
+      RUST_VERSION: "1.100.1"
+      ASSET: nvreo-linux-x86_64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain (pinned)
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - name: The tag is the crate's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          crate="$(sed -n 's/^version = "\(.*\)"$/\1/p' nvreo/Cargo.toml | head -n 1)"
+          [ "v$crate" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but nvreo/Cargo.toml says $crate" >&2; exit 1; }
+
+      - name: Build (release, patched neolink_core)
+        run: |
+          NVREO_TARGET="$RUNNER_TEMP/build" ./build.sh patched
+          git diff --exit-code -- nvreo/Cargo.lock || { echo "the build changed Cargo.lock: commit the lock it needs" >&2; exit 1; }
+
+      - name: Strip, checksum
+        run: |
+          mkdir dist
+          install -m 0755 "$RUNNER_TEMP/build/release/nvreo" "dist/$ASSET"
+          strip "dist/$ASSET"
+          (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")
+          ls -l dist
+          cat "dist/$ASSET.sha256"
+          ldd "dist/$ASSET"
+
+      - name: It runs (no arguments: usage, exit 2)
+        run: |
+          set +e
+          "dist/$ASSET" </dev/null 2>usage.txt
+          rc=$?
+          set -e
+          cat usage.txt
+          [ "$rc" = "2" ] || { echo "expected exit 2, got $rc" >&2; exit 1; }
+          grep -q '^usage:' usage.txt
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/$ASSET" "dist/$ASSET.sha256" \
+            --repo "$GITHUB_REPOSITORY" --title "nvreo $GITHUB_REF_NAME" \
+            --notes "Linux x86_64 (glibc, built on Ubuntu 24.04), stripped. sha256: $(cut -d' ' -f1 "dist/$ASSET.sha256"). Source: this tag (AGPL-3.0-or-later); it links neolink_core at the commit pinned in build.sh with neolink-core-idle.patch applied."

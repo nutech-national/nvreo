@@ -1,0 +1,127 @@
+diff --git a/crates/core/src/bc_protocol/connection/udpsource.rs b/crates/core/src/bc_protocol/connection/udpsource.rs
+index 3a9fc77..cff589d 100644
+--- a/crates/core/src/bc_protocol/connection/udpsource.rs
++++ b/crates/core/src/bc_protocol/connection/udpsource.rs
+@@ -340,7 +340,10 @@ impl UdpPayloadInner {
+         let socket_out_tx = socket_out_tx.clone();
+         let thread_client_id = client_id;
+         let thread_camera_id = camera_id;
+-        const TIME_OUT: u64 = 10;
++        // nvreo patch: the camera's own heartbeat comes every 10 s (its D2C_C_R says hb 10000, hbt 60000), so
++        // a 10 s receive timeout drops an idle session. NV_BC_RECV_TIMEOUT_S overrides it.
++        #[allow(non_snake_case)]
++        let TIME_OUT: u64 = nv_env("NV_BC_RECV_TIMEOUT_S").unwrap_or(10);
+         let mut recv_timeout = Box::pin(sleep(Duration::from_secs(TIME_OUT)));
+         set.spawn(async move {
+             let result = tokio::select! {
+@@ -409,14 +412,28 @@ impl UdpPayloadInner {
+         let ack_cancel = cancel.clone();
+         let mut ack_interval = interval(Duration::from_millis(10)); // Offical Client does ack every 10ms
+         ack_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+-        let (ack_tx, ack_rx) = watch(UdpAck::empty(camera_id));
++        let (ack_tx, mut ack_rx) = watch(UdpAck::empty(camera_id));
+         let ack_socket_in_tx = socket_in_tx.clone();
++        // nvreo patch: with NV_BC_ACK_IDLE_MS set, an ack goes out when there is something new to acknowledge
++        // (at most one per 10 ms) and otherwise once per that many ms, instead of 100 a second for ever: on a
++        // metered SIM the idle acks alone are megabytes an hour.
++        let ack_idle = nv_env("NV_BC_ACK_IDLE_MS");
+         set.spawn(async move {
+             tokio::select! {
+                 _ = ack_cancel.cancelled() => {
+                     Result::Ok(())
+                 },
+                 v = async {
++                    if let Some(idle_ms) = ack_idle {
++                        loop {
++                            if let Ok(Err(_)) = tokio::time::timeout(Duration::from_millis(idle_ms), ack_rx.changed()).await {
++                                break Result::Ok(());
++                            }
++                            let ack_packet = BcUdp::Ack(ack_rx.borrow_and_update().clone());
++                            ack_socket_in_tx.send(ack_packet).await?;
++                            sleep(Duration::from_millis(10)).await;
++                        }
++                    } else {
+                     loop {
+                         ack_interval.tick().await;
+                         // Send an ack packet
+@@ -424,6 +441,7 @@ impl UdpPayloadInner {
+                         let ack_packet = BcUdp::Ack(ack_rx.borrow().clone());
+                         ack_socket_in_tx.send(ack_packet).await?;
+                     }
++                    }
+                 } => v,
+             }
+         });
+@@ -432,7 +450,8 @@ impl UdpPayloadInner {
+         let thread_client_id = client_id;
+         let thread_camera_id = camera_id;
+         let thread_sender = socket_in_tx.clone();
+-        let mut thread_interval = interval(Duration::from_secs(1));
++        // nvreo patch: NV_BC_HB_MS sets the heartbeat's period (upstream: 1 s)
++        let mut thread_interval = interval(Duration::from_millis(nv_env("NV_BC_HB_MS").unwrap_or(1000)));
+         let thread_cancel = cancel.clone();
+         set.spawn(async move {
+             tokio::select! {
+@@ -485,7 +504,10 @@ impl UdpPayloadInner {
+                 for (_, resend) in self.sent.iter() {
+                     self.socket_in.feed(BcUdp::Data(resend.clone())).await?;
+                 }
+-                self.ack_tx.send_replace(self.build_send_ack()); // Ensure we update the ack packet sometimes too
++                // nvreo patch: when acks are change-driven, an idle tick has nothing new to acknowledge
++                if nv_env("NV_BC_ACK_IDLE_MS").is_none() || !self.recieved.is_empty() {
++                    self.ack_tx.send_replace(self.build_send_ack()); // Ensure we update the ack packet sometimes too
++                }
+                 Result::Ok(())
+             },
+             v = self.thread_sink.next() => {
+@@ -511,6 +533,31 @@ impl UdpPayloadInner {
+                 // Incomming from socket
+                 // Outgoing to application
+                 let (item, addr) = v.ok_or(Error::BcUdpDropReciver(BcUdpDropReciverKind::NoneRecieved))?;
++                if nv_env("NV_BC_STATS").is_some() {
++                    // nvreo patch: what the camera sends, counted (acks, data packets and bytes, new/dup, discovery)
++                    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++                    static N: [AtomicU64; 6] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
++                    static LAST: AtomicU64 = AtomicU64::new(0);
++                    match &item {
++                        BcUdp::Ack(a) => { N[0].fetch_add(1, Relaxed); N[5].fetch_add(a.payload.len() as u64, Relaxed); }
++                        BcUdp::Data(d) => {
++                            N[1].fetch_add(1, Relaxed);
++                            N[2].fetch_add(d.payload.len() as u64, Relaxed);
++                            if d.packet_id < self.packets_want { N[3].fetch_add(1, Relaxed); }
++                        }
++                        BcUdp::Discovery(d) => {
++                            N[4].fetch_add(1, Relaxed);
++                            if nv_env("NV_BC_STATS") == Some(2) { eprintln!("bcstats disc {:?}", d.payload); }
++                        }
++                    }
++                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
++                    if now >= LAST.load(Relaxed) + 10 {
++                        LAST.store(now, Relaxed);
++                        eprintln!("bcstats acks={} ack_payload={} data={} data_bytes={} dup={} disc={} from_camera={}",
++                            N[0].swap(0, Relaxed), N[5].swap(0, Relaxed), N[1].swap(0, Relaxed), N[2].swap(0, Relaxed),
++                            N[3].swap(0, Relaxed), N[4].swap(0, Relaxed), addr == camera_addr);
++                    }
++                }
+                 if addr == camera_addr {
+                     match item {
+                         BcUdp::Discovery(UdpDiscovery{
+@@ -540,6 +587,9 @@ impl UdpPayloadInner {
+                                     // error!("packets_want: {}", this.packets_want);
+                                     self.recieved.insert(packet_id, data.payload);
+                                     self.ack_tx.send_replace(self.build_send_ack());
++                                } else if nv_env("NV_BC_ACK_IDLE_MS").is_some() {
++                                    // nvreo patch: a packet we already have means our ack was lost: say it again
++                                    self.ack_tx.send_replace(self.build_send_ack());
+                                 }
+                             }
+                         },
+@@ -794,3 +844,8 @@ async fn connect_try_port(port: u16) -> Result<UdpSocket> {
+ 
+     Ok(socket)
+ }
++
++/// nvreo patch: a whole number from the environment (read each time: this is a proof, not a product)
++fn nv_env(name: &str) -> Option<u64> {
++    std::env::var(name).ok().and_then(|v| v.parse().ok())
++}

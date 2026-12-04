@@ -1,0 +1,15 @@
+# nvreo: the camera bridge's helper (README.md beside this directory).
+# It links neolink_core (AGPL-3.0-or-later), so this program is AGPL-3.0-or-later too.
+[package]
+name = "nvreo"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+neolink_core = { git = "https://github.com/QuantumEntangledAndy/neolink.git", rev = "6e05e7844b5b50f89787d30bffcbbd3471bfcfde" }
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+opt-level = 2
