@@ -2,7 +2,7 @@
 # It links neolink_core (AGPL-3.0-or-later), so this program is AGPL-3.0-or-later too.
 [package]
 name = "nvreo"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false
@@ -10,6 +10,9 @@ publish = false
 [dependencies]
 neolink_core = { git = "https://github.com/QuantumEntangledAndy/neolink.git", rev = "6e05e7844b5b50f89787d30bffcbbd3471bfcfde" }
 tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+md5 = "0.7.0"   # the tests' fake camera checks a login the way a camera does
 
 [profile.release]
 opt-level = 2

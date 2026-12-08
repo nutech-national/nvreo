@@ -24,6 +24,12 @@
 // starts the camera turning, "ptz stop" stops it; the answer is one text frame "ok" (or 0x3f). THE CAMERA TURNS
 // UNTIL IT IS TOLD TO STOP, so a turn is kept only while it is repeated: PTZ_KEEP_MS after the last "ptz <dir>"
 // the helper sends the stop itself, and again before it exits on a signal.
+//
+// First-time setup (README "First-time setup", setup.rs): with "setup", "settings" or "check" in place of the
+// port the helper does that one job and exits: no socket, no video.
+//   printf '%s\n' "$NEW_PASSWORD" | nvreo <UID> setup
+
+mod setup;
 
 use neolink_core::bc_protocol::{
     BcCamera, BcCameraOpt, ConnectionProtocol, Credentials, DiscoveryMethods, StreamKind,
@@ -146,8 +152,12 @@ fn log(t0: Instant, what: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let port: Option<u16> = args.get(2).and_then(|p| p.parse().ok());
-    if args.len() < 3 || args.len() > 4 || port.is_none() {
+    let job = args.get(2).map(|j| j.as_str()).filter(|j| ["setup", "settings", "check"].contains(j));
+    // "setup" is always the user admin: the only one a factory-fresh camera has
+    if args.len() < 3 || args.len() > 4 || (port.is_none() && job.is_none()) || (job == Some("setup") && args.len() != 3) {
         eprintln!("usage: printf '%s\\n' \"$PASSWORD\" | nvreo <UID> <port> [user]");
+        eprintln!("       printf '%s\\n' \"$NEW_PASSWORD\" | nvreo <UID> setup");
+        eprintln!("       printf '%s\\n' \"$PASSWORD\" | nvreo <UID> settings|check [user]");
         std::process::exit(2);
     }
     // The cheap idle (neolink-core-idle.patch reads these): acknowledge when there is something to acknowledge
@@ -169,9 +179,44 @@ fn main() {
         eprintln!("no password on stdin");
         std::process::exit(2);
     }
+    // a setup job takes a whole line only: a line cut off before its end must never become a camera's password
+    if job.is_some() && !password.ends_with('\n') {
+        eprintln!("no whole password line on stdin");
+        std::process::exit(2);
+    }
     let password = password.trim_end_matches(['\r', '\n']).to_string();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+    if let Some(job) = job {
+        let t0 = Instant::now();
+        let uid = args[1].clone();
+        let dial = move |user: &str, password: Option<String>| camera_opt(&uid, user, password);
+        let say = move |line: &str| log(t0, line);
+        let code = rt.block_on(async {
+            match job {
+                "setup" => setup::setup(&dial, &say, &password).await,
+                _ => setup::review(&dial, &say, &user, &password, job == "settings").await,
+            }
+        });
+        std::process::exit(code);
+    }
     rt.block_on(run(args[1].clone(), port.unwrap_or(0), user, password));
+}
+
+// The camera, found by its UID through the relay (the only road to one on a SIM). Never an address or TCP here:
+// the library's TCP check sends a login of its own (a wrong one) on every connect.
+fn camera_opt(uid: &str, user: &str, password: Option<String>) -> BcCameraOpt {
+    BcCameraOpt {
+        name: "cam".to_string(),
+        channel_id: 0,
+        addrs: vec![],
+        uid: Some(uid.to_string()),
+        port: None,
+        protocol: ConnectionProtocol::Udp,
+        discovery: DiscoveryMethods::Cellular,
+        max_discovery_retries: 30,
+        credentials: Credentials { username: user.to_string(), password },
+        debug: false,
+    }
 }
 
 async fn run(uid: String, port: u16, user: String, password: String) {
@@ -184,18 +229,7 @@ async fn run(uid: String, port: u16, user: String, password: String) {
             std::process::exit(1);
         }
     };
-    let opt = BcCameraOpt {
-        name: "cam".to_string(),
-        channel_id: 0,
-        addrs: vec![],
-        uid: Some(uid.clone()),
-        port: None,
-        protocol: ConnectionProtocol::Udp,
-        discovery: DiscoveryMethods::Cellular,
-        max_discovery_retries: 30,
-        credentials: Credentials { username: user, password: Some(password) },
-        debug: false,
-    };
+    let opt = camera_opt(&uid, &user, Some(password));
     let camera = match BcCamera::new(&opt).await {
         Ok(c) => c,
         Err(e) => {

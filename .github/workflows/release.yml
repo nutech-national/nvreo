@@ -71,4 +71,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" "dist/$ASSET" "dist/$ASSET.sha256" \
             --repo "$GITHUB_REPOSITORY" --title "nvreo $GITHUB_REF_NAME" \
-            --notes "Linux x86_64 (glibc, built on Ubuntu 24.04), stripped. sha256: $(cut -d' ' -f1 "dist/$ASSET.sha256"). Source: this tag (AGPL-3.0-or-later); it links neolink_core at the commit pinned in build.sh with the two patches here applied."
+            --notes "Linux x86_64 (glibc, built on Ubuntu 24.04), stripped. sha256: $(cut -d' ' -f1 "dist/$ASSET.sha256"). Source: this tag (AGPL-3.0-or-later); it links neolink_core at the commit pinned in build.sh with the patches here applied."

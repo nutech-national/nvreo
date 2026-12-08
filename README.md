@@ -5,8 +5,9 @@ camera on a cellular SIM), stays logged in without pulling video, and hands the 
 the moment one connects. It does the protocol and nothing else: no RTSP, no transcoding, no storage.
 
 It links `neolink_core` from [neolink](https://github.com/QuantumEntangledAndy/neolink) (AGPL-3.0-or-later) at a
-pinned commit, with two patches (`neolink-core-idle.patch`: fewer packets while idle;
-`neolink-core-recordings.patch`: the SD card's recordings, below), so this program is AGPL-3.0-or-later too and
+pinned commit, with three patches (`neolink-core-idle.patch`: fewer packets while idle;
+`neolink-core-recordings.patch`: the SD card's recordings, below; `neolink-core-settings.patch`: the settings
+"First-time setup" reads, the encoder's among them), so this program is AGPL-3.0-or-later too and
 its source is public. Whatever runs it talks to it over stdin and a loopback socket and
 is a separate program.
 
@@ -88,3 +89,44 @@ one the helper sends the stop itself, three tries. It also stops a turning camer
 `ptz stop` is always sent to the camera, whatever the helper believes. A move or stop takes about a second on a
 cellular link and a few hundred bytes; it needs no video.
 
+## First-time setup
+
+With a word in place of the port the helper does one job and exits: no socket, no video.
+
+```sh
+printf '%s\n' "$NEW_PASSWORD" | nvreo <UID> setup            # a factory-fresh camera
+printf '%s\n' "$PASSWORD"     | nvreo <UID> settings [user]  # a camera that is set up: the settings only
+printf '%s\n' "$PASSWORD"     | nvreo <UID> check [user]     # reads only
+```
+
+A factory-fresh Reolink camera has the user `admin` with an empty password, and nothing in the protocol says "not
+set up yet" except that this login is accepted.
+
+* **`setup`** logs in as `admin` with the empty password, **once**. A camera that refuses it has a password
+  already: it is left alone (`setup_refused why=has_password`, exit 3; no second try, no other message). Otherwise
+  it reads the users (message 58), writes `admin` back with the new password (59, `userSetState` `modify`), ends
+  the session and **logs in again with the new password: only that counts** (`password_set verified=1`). The
+  library does not wait for the camera's answer to the write, so the write alone proves nothing; when the new login
+  is refused the helper says `setup_failed step=verify ... state=unknown`, exits 1 and touches no setting. Run
+  `setup` again to find out: a camera that now refuses the empty password took the new one. A camera that answers
+  the write with a refusal is left there (`setup_failed step=password why=refused`), with no login after it. The
+  session is ended without the protocol's logout, which would send a password again.
+* **The settings**, each read first and written only when it differs, then read again: recording on (81, written
+  with 82), the FTP upload off (70, 71) and email off (217, 216). One line each:
+  `setting name=record enable=1 wanted=1 changed=1`. Only the setting's own `<enable>` counts, never a schedule
+  entry's. A setting the camera refuses to read (`unread=1 code=...`: a battery model may have no record
+  schedule) is skipped. One that gets no answer or an answer in an unknown shape (`read_failed=1`), or that does
+  not keep the write (`write_failed=1`), makes the exit code 4: the session ending early is never "done".
+* **The low stream** (message 56, written with 57: the camera's own XML back with two numbers changed) is set to
+  10 frames a second and 192 kbit/s, what a metered SIM can carry; the high stream is left as it is.
+  `stream name=sub size=896x512 frame=10 kbit=192 ... changed=1`. A camera takes only the values its own menu
+  offers: when it keeps others the line says `write_failed=1` with what it holds (exit 4).
+* `setting name=lockout unknown=1` is always printed: no message of this protocol is known to read or set the
+  camera's lock after wrong logins.
+* **The password** is one whole line on stdin (a line cut off before its newline is refused), never an argument
+  and never printed: 8 to 31 characters (31 is the
+  protocol's field) of letters, digits and `-_.!@#$%^*+=`, with a letter and a digit.
+* Exit codes: 0 done, 1 failed, 2 usage, 3 the camera already has a password, 4 a setting was not written.
+* **Tests** (`./build.sh patched test`) run against a fake camera: loopback TCP, the protocol's framing. All
+  three commands have also run against a real cellular camera through the relay, `setup` on one fresh from a
+  factory reset: the empty-password login and message 59 worked there as they are reported to on a LAN.

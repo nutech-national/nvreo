@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build nvreo. Needs cargo (macOS: brew install rust) and git.
-#   ./build.sh patched    neolink_core + neolink-core-idle.patch + neolink-core-recordings.patch: the helper
+#   ./build.sh patched    neolink_core + neolink-core-idle.patch + neolink-core-recordings.patch +
+#                         neolink-core-settings.patch: the helper
 #   ./build.sh            unmodified neolink_core at the pinned commit (does not build: the SD card needs the patch)
 # The binary lands in $NVREO_TARGET/release/nvreo (default: a temp dir printed at the end; ~270 MB of build files).
 set -eu
@@ -16,6 +17,7 @@ if [ "${1:-}" = patched ]; then
   git -C "$SRC" clean -q -f -d
   git -C "$SRC" apply "$HERE/neolink-core-idle.patch"
   git -C "$SRC" apply "$HERE/neolink-core-recordings.patch"
+  git -C "$SRC" apply "$HERE/neolink-core-settings.patch"
   if [ "${2:-}" = test ]; then      # ./build.sh patched test: the helper's own unit tests first
     CARGO_TARGET_DIR="$OUT" cargo test --release --config "patch.\"$URL\".neolink_core.path=\"$SRC/crates/core\""
   fi
