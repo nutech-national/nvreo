@@ -2,12 +2,13 @@ diff --git a/crates/core/src/bc/model.rs b/crates/core/src/bc/model.rs
 index 58c0b02..ec51687 100644
 --- a/crates/core/src/bc/model.rs
 +++ b/crates/core/src/bc/model.rs
-@@ -121,6 +121,8 @@ pub const MSG_ID_REC_DOWNLOAD_STOP: u32 = 144;
+@@ -121,6 +121,9 @@ pub const MSG_ID_REC_DOWNLOAD_STOP: u32 = 144;
  /// Messages whose XML is passed through untyped (nvreo)
  pub(crate) fn is_raw_msg(msg_id: u32) -> bool {
      matches!(msg_id, 5 | 7 | 8 | 13 | 14 | 15 | 16 | 123 | 142 | 143 | 144)
-+        // nvreo: the settings a first-time setup reads (encoder, FTP task, record schedule, email task)
-+        || matches!(msg_id, 56 | 70 | 81 | 217)
++        // nvreo: the settings a first-time setup reads (name on the picture, record config, encoder, FTP task,
++        // record schedule, the card, clock and zone, daylight saving, the motion sensor, email task)
++        || matches!(msg_id, 44 | 54 | 56 | 70 | 81 | 102 | 104 | 106 | 212 | 217)
  }
  
  /// An empty password in legacy format

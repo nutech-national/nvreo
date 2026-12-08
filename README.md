@@ -61,7 +61,7 @@ Instead of `sub` or `main`, a connection's first line may ask about the camera's
 
 | first line | what comes back |
 |---|---|
-| `time` | one text frame (`0x30`): `local=<s> west=<s>`. `local` is the camera's wall clock as if it were UTC, in seconds; `west` is how far west of UTC the camera is set (18000 = UTC-5). UTC = local + west |
+| `time` | one text frame (`0x30`): `local=<s> west=<s>` (out of message 104; while the camera is in daylight-saving time `west` is an hour less than its zone's, so the sum is UTC all year). `local` is the camera's wall clock as if it were UTC, in seconds; `west` is how far west of UTC the camera is set (18000 = UTC-5). UTC = local + west |
 | `days sub <from> <to>` | one text frame: the camera's XML naming the days of that range that have recordings (`<dayType><index>`: 0 is the range's month's first day). Ask one calendar month at a time |
 | `files sub\|main <from> <to>` | one text frame per page of the camera's file list (`<FileInfo>` with `startTime`, `endTime`, `recordType`), none when there is nothing. Ask within one day: a range across midnight returns nothing on some cameras |
 | `play sub\|main <from> <to>` | the recording's frames, as for live, from the first keyframe at or after `<from>` to `<to>` or the end of the recording; before each keyframe a `0x31` frame holds the camera's clock at it (u32, big endian, seconds, as `local` above). Then the connection closes |
@@ -99,6 +99,11 @@ printf '%s\n' "$PASSWORD"     | nvreo <UID> settings [user]  # a camera that is 
 printf '%s\n' "$PASSWORD"     | nvreo <UID> check [user]     # reads only
 ```
 
+After those words, in any order and each optional: `name=<text>` (the camera's name: the device's and the one
+drawn on its picture; 1 to 31 letters, digits, spaces and `-_.`), `zone=<seconds west of UTC>` (18000 = UTC-5:
+west is positive, as the camera counts), `dst=us|off` (the United States' daylight-saving rule, or none) and
+`date=mdy|dmy|ymd` (the date on the picture). What is not named is left as the camera has it.
+
 A factory-fresh Reolink camera has the user `admin` with an empty password, and nothing in the protocol says "not
 set up yet" except that this login is accepted.
 
@@ -121,8 +126,22 @@ set up yet" except that this login is accepted.
   10 frames a second and 192 kbit/s, what a metered SIM can carry; the high stream is left as it is.
   `stream name=sub size=896x512 frame=10 kbit=192 ... changed=1`. A camera takes only the values its own menu
   offers: when it keeps others the line says `write_failed=1` with what it holds (exit 4).
-* `setting name=lockout unknown=1` is always printed: no message of this protocol is known to read or set the
-  camera's lock after wrong logins.
+* **The clock, the zone and the name** come from the camera's general settings (message 104, written with 105:
+  its own XML back with fields changed) and its daylight-saving rule (106, 107, written first: the camera then says
+  itself whether its wall clock is an hour ahead). A clock more than 5 s from the caller's is set, asked or not.
+  `dst enable=1 us_rule=1 wanted=us changed=1`,
+  `clock west=18000 off_secs=-1 date="MDY" wanted_west=18000 wanted_date=MDY changed=1`,
+  `name device="..." wanted="..." changed=1`. The name drawn on the picture is message 44 (written with 45),
+  `name_on_picture is="..."`; a camera may change it by itself when its device name changes.
+* **The lock after wrong logins** is in the same general settings: `setting name=lockout enable=1 tries=10
+  secs=300 wanted=1 changed=0`. It is turned on when it is off; `unknown=1` is a camera that does not say.
+* **`nvreo <UID> format-card [user]`** is a job of its own and ERASES the camera's SD card (message 103, a quick
+  format). It is done when the camera said yes and the card reads formatted, mounted and at least four fifths
+  free; a camera can go on telling the session that asked the card's old figure, so after 180 s of that one new
+  login asks again (`format_recheck`). With no answer and no change it ends `format_failed
+  why=no_answer_state_unknown`.
+* **The SD card** is otherwise said and never changed (message 102): `card present=1 format=1 mount=1 size_mb=... free_mb=...`.
+  A card with no free space that lists no recordings is full of something else, and the camera records nothing.
 * **The password** is one whole line on stdin (a line cut off before its newline is refused), never an argument
   and never printed: 8 to 31 characters (31 is the
   protocol's field) of letters, digits and `-_.!@#$%^*+=`, with a letter and a digit.

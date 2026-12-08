@@ -152,14 +152,30 @@ fn log(t0: Instant, what: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let port: Option<u16> = args.get(2).and_then(|p| p.parse().ok());
-    let job = args.get(2).map(|j| j.as_str()).filter(|j| ["setup", "settings", "check"].contains(j));
-    // "setup" is always the user admin: the only one a factory-fresh camera has
-    if args.len() < 3 || args.len() > 4 || (port.is_none() && job.is_none()) || (job == Some("setup") && args.len() != 3) {
+    let job = args.get(2).map(|j| j.as_str()).filter(|j| ["setup", "settings", "check", "format-card"].contains(j));
+    // A job's words after it: [user] (not for "setup": always admin, the only user a factory-fresh camera has),
+    // then name=<text> zone=<seconds west of UTC> dst=us|off date=mdy|dmy|ymd in any order (setup.rs `wants`).
+    let rest: &[String] = if args.len() > 3 { &args[3..] } else { &[] };
+    let has_user = job.is_some() && job != Some("setup") && rest.first().is_some_and(|w| !w.contains('='));
+    let want = if job.is_some() { setup::wants(&rest[usize::from(has_user)..]) } else { Ok(setup::Want::default()) };
+    let bad = match job {
+        None => args.len() < 3 || args.len() > 4 || port.is_none(),
+        // erasing a card takes no wishes: the user at most
+        Some("format-card") => rest.len() > usize::from(has_user),
+        Some(_) => want.is_err(),
+    };
+    if bad {
+        if let Err(why) = &want {
+            eprintln!("{}", why);
+        }
         eprintln!("usage: printf '%s\\n' \"$PASSWORD\" | nvreo <UID> <port> [user]");
-        eprintln!("       printf '%s\\n' \"$NEW_PASSWORD\" | nvreo <UID> setup");
-        eprintln!("       printf '%s\\n' \"$PASSWORD\" | nvreo <UID> settings|check [user]");
+        eprintln!("       printf '%s\\n' \"$NEW_PASSWORD\" | nvreo <UID> setup [name=<text>] [zone=<seconds west of UTC>] [dst=us|off] [date=mdy|dmy|ymd]");
+        eprintln!("       printf '%s\\n' \"$PASSWORD\" | nvreo <UID> settings|check [user] [name=...] [zone=...] [dst=...] [date=...]");
+        eprintln!("       printf '%s\\n' \"$PASSWORD\" | nvreo <UID> format-card [user]      ERASES the camera's SD card");
         std::process::exit(2);
     }
+    let mut want = want.unwrap_or_default();
+    want.now = Some(setup::utc_now);
     // The cheap idle (neolink-core-idle.patch reads these): acknowledge when there is something to acknowledge
     // or every 5 s, a heartbeat every 5 s, and 65 s without a packet before the session counts as lost. Set
     // before any thread exists.
@@ -173,7 +189,7 @@ fn main() {
         eprintln!("the UID is letters and digits");
         std::process::exit(2);
     }
-    let user = args.get(3).cloned().unwrap_or_else(|| "admin".to_string());
+    let user = if job.is_none() || has_user { args.get(3).cloned() } else { None }.unwrap_or_else(|| "admin".to_string());
     let mut password = String::new();
     if std::io::stdin().read_line(&mut password).is_err() {
         eprintln!("no password on stdin");
@@ -193,8 +209,9 @@ fn main() {
         let say = move |line: &str| log(t0, line);
         let code = rt.block_on(async {
             match job {
-                "setup" => setup::setup(&dial, &say, &password).await,
-                _ => setup::review(&dial, &say, &user, &password, job == "settings").await,
+                "setup" => setup::setup(&dial, &say, &password, &want).await,
+                "format-card" => setup::format_card(&dial, &say, &user, &password).await,
+                _ => setup::review(&dial, &say, &user, &password, job == "settings", &want).await,
             }
         });
         std::process::exit(code);
@@ -372,16 +389,16 @@ async fn ask(t0: Instant, n: u32, camera: &BcCamera, uid: &str, words: &[&str], 
     log(t0, &format!("ask n={} what={}", n, words[0]));
     match (words[0], range(words)) {
         ("time", _) => {
-            match camera.get_time().await {
-                Ok(Some(t)) => {
-                    // The camera gives its wall clock and how far west of UTC it is, in seconds (18000 = UTC-5).
-                    // neolink_core reads that offset as east, so its UTC is off by twice the offset: undo it.
-                    // local = the wall clock as if it were UTC, in seconds; UTC = local + west.
-                    let west = t.offset().whole_seconds() as i64;
-                    let text = format!("local={} west={}", t.unix_timestamp() + west, west);
-                    put(wr, 0x30, 0, text.as_bytes()).await
-                }
-                other => put(wr, 0x3f, 0, format!("error={:?}", other.err()).as_bytes()).await,
+            // The camera gives its wall clock and how far west of UTC its zone is, in seconds (18000 = UTC-5).
+            // local = the wall clock as if it were UTC, in seconds; UTC = local + west. In daylight-saving time
+            // the wall clock is an hour ahead of the zone, so west is then an hour less (setup::clock_to_utc).
+            match camera.raw_request(setup::MSG_GENERAL_GET, None).await {
+                Ok((200, Some(xml))) => match setup::clock_to_utc(&String::from_utf8_lossy(&xml)) {
+                    Some((local, west)) => put(wr, 0x30, 0, format!("local={} west={}", local, west).as_bytes()).await,
+                    None => put(wr, 0x3f, 0, b"code=200 no_clock").await,
+                },
+                Ok((code, _)) => put(wr, 0x3f, 0, format!("code={}", code).as_bytes()).await,
+                Err(e) => put(wr, 0x3f, 0, format!("error={:?}", e).as_bytes()).await,
             };
         }
         ("days", Some(range)) => {
