@@ -76,6 +76,17 @@ Instead of `sub` or `main`, a connection's first line may ask about the camera's
   reading of a partly encrypted media message (it cut the payload at the encrypted length, which loses most of
   every downloaded frame).
 
+## The battery
+
+A connection whose first line is `battery` gets one text frame (`0x30`), or a refusal (`0x3f`) from a camera that has
+none (message 253):
+
+    percent=100 charge=none adapter=none low=0 mv=8272 ma=-238 temp=18
+
+`charge` (none, charging, chargeComplete) and `adapter` (none, adapter, solarPanel) are the camera's own words;
+`ma` is below zero while the battery is being used. A helper that answers this says `asks battery` before `ready`:
+an older one takes the word for a viewer and starts the video.
+
 ## Pan and tilt
 
 A connection whose first line is one of these gets one text frame (`0x30`, `ok`) or a refusal (`0x3f`), then closes:
@@ -102,7 +113,9 @@ printf '%s\n' "$PASSWORD"     | nvreo <UID> check [user]     # reads only
 After those words, in any order and each optional: `name=<text>` (the camera's name: the device's and the one
 drawn on its picture; 1 to 31 letters, digits, spaces and `-_.`), `zone=<seconds west of UTC>` (18000 = UTC-5:
 west is positive, as the camera counts), `dst=us|off` (the United States' daylight-saving rule, or none) and
-`date=mdy|dmy|ymd` (the date on the picture). What is not named is left as the camera has it.
+`date=mdy|dmy|ymd` (the date on the picture) and
+`turn=180|0` (the picture turned in the camera, for one that hangs upside down: the camera draws the time and its
+name after the turn). What is not named is left as the camera has it.
 
 A factory-fresh Reolink camera has the user `admin` with an empty password, and nothing in the protocol says "not
 set up yet" except that this login is accepted.
@@ -133,6 +146,8 @@ set up yet" except that this login is accepted.
   `clock west=18000 off_secs=-1 date="MDY" wanted_west=18000 wanted_date=MDY changed=1`,
   `name device="..." wanted="..." changed=1`. The name drawn on the picture is message 44 (written with 45),
   `name_on_picture is="..."`; a camera may change it by itself when its device name changes.
+* **The picture's turn** (message 26, written with 25: the camera's own XML back with `mirror` and `flip` changed):
+  `turn mirror=1 flip=1 wanted=180 changed=1`. Nothing is written without `turn=`.
 * **The lock after wrong logins** is in the same general settings: `setting name=lockout enable=1 tries=10
   secs=300 wanted=1 changed=0`. It is turned on when it is off; `unknown=1` is a camera that does not say.
 * **`nvreo <UID> format-card [user]`** is a job of its own and ERASES the camera's SD card (message 103, a quick

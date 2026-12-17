@@ -58,6 +58,8 @@ const MSG_DST_GET: u32 = 106;
 const MSG_DST_SET: u32 = 107;
 const MSG_OSD_GET: u32 = 44;
 const MSG_OSD_SET: u32 = 45;
+const MSG_PICTURE_GET: u32 = 26;
+const MSG_PICTURE_SET: u32 = 25;
 const CLOCK_SLACK: i64 = 5; // seconds a camera's clock may be off before it is set
 
 /// What the caller asked for beyond the fixed settings. None: leave it as the camera has it.
@@ -72,6 +74,9 @@ pub struct Want {
     pub dst_us: Option<bool>,
     /// How the date is written on the picture: "MDY", "DMY" or "YMD".
     pub date: Option<String>,
+    /// The picture turned by 180 degrees in the camera (hung upside down): true = turned, false = not. The
+    /// camera draws the time and its name after the turn, so they stay the right way up.
+    pub turned: Option<bool>,
     /// The caller's clock (UTC seconds). With it a camera's clock that is off by more than a few seconds is set.
     pub now: Option<fn() -> i64>,
 }
@@ -81,7 +86,7 @@ pub fn utc_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// The words after a job: name=<text> zone=<seconds west of UTC> dst=us|off date=mdy|dmy|ymd, each at most once.
+/// The words after a job: name=<text> zone=<seconds west of UTC> dst=us|off date=mdy|dmy|ymd turn=180|0, each at most once.
 pub fn wants(words: &[String]) -> Result<Want, String> {
     let mut want = Want::default();
     for word in words {
@@ -117,6 +122,13 @@ pub fn wants(words: &[String]) -> Result<Want, String> {
                     _ => return Err("date= is mdy, dmy or ymd".to_string()),
                 }
                 .to_string());
+            }
+            "turn" if want.turned.is_none() => {
+                want.turned = Some(match value {
+                    "180" => true,
+                    "0" => false,
+                    _ => return Err("turn= is 180 or 0".to_string()),
+                });
             }
             _ => return Err(format!("not understood: {:?}", word)),
         }
@@ -672,6 +684,46 @@ async fn picture_name(camera: &BcCamera, say: &Say, apply: bool, want: &Want) ->
     }
 }
 
+// The picture's turn (message 26, written with 25): mirror and flip together are a turn by 180 degrees. The
+// camera's own XML goes back with those two fields changed. Returns how many failed.
+async fn picture_turn(camera: &BcCamera, say: &Say, apply: bool, want: &Want) -> u32 {
+    const P: &str = "InputAdvanceCfg";
+    fn now(xml: &str) -> Option<(String, String)> {
+        let bit = |name: &str| text_in(xml, P, name).filter(|v| v == "0" || v == "1");
+        Some((bit("mirror")?, bit("flip")?))
+    }
+    let xml = match read_xml(camera, MSG_PICTURE_GET).await {
+        Ok(xml) => xml,
+        Err(code) => return unread(say, "turn", code),
+    };
+    let Some((mirror, flip)) = now(&xml) else {
+        return unread(say, "turn", 200);
+    };
+    let wanted = match want.turned {
+        Some(true) => "180",
+        Some(false) => "0",
+        None => "asis",
+    };
+    let bit = if want.turned == Some(true) { "1" } else { "0" };
+    if want.turned.is_none() || !apply || (mirror == bit && flip == bit) {
+        say(&format!("turn mirror={} flip={} wanted={} changed=0", mirror, flip, wanted));
+        return 0;
+    }
+    let Some(body) = with_fields(&xml, P, &[("mirror", bit.to_string()), ("flip", bit.to_string())]) else {
+        return unread(say, "turn", 200);
+    };
+    let code = write_xml(camera, MSG_PICTURE_SET, body).await;
+    let after = read_xml(camera, MSG_PICTURE_GET).await.ok().and_then(|x| now(&x));
+    let (m, f) = after.unwrap_or_default();
+    if code == 200 && m == bit && f == bit {
+        say(&format!("turn mirror={} flip={} wanted={} changed=1", m, f, wanted));
+        0
+    } else {
+        say(&format!("turn write_failed=1 code={} mirror={} flip={} wanted={}", code, m, f, wanted));
+        1
+    }
+}
+
 // The low stream's frame rate and bitrate: read; with `apply`, written when they differ and read again. Returns
 // how many failed (0 or 1). A camera that refuses the read has no such setting.
 async fn low_stream(camera: &BcCamera, say: &Say, apply: bool) -> u32 {
@@ -825,7 +877,7 @@ async fn settings(camera: &BcCamera, say: &Say, apply: bool, want: &Want) -> u32
                 say(&format!("setting name={} read_failed=1 code={}", knob.name, code));
                 if code == 0 {
                     // no answer at all: the session is gone, and each further ask would only wait out its time
-                    failed += (KNOBS.len() - i - 1) as u32 + 4; // and the low stream, daylight saving, the clock, the name
+                    failed += (KNOBS.len() - i - 1) as u32 + 5; // and the low stream, daylight saving, the clock, the name, the turn
                     say("settings_stopped why=no_answer");
                     say("setting name=lockout unknown=1");
                     return failed;
@@ -868,8 +920,25 @@ async fn settings(camera: &BcCamera, say: &Say, apply: bool, want: &Want) -> u32
     failed += daylight(camera, say, apply, want).await;
     failed += general(camera, say, apply, want).await;
     failed += picture_name(camera, say, apply, want).await;
+    failed += picture_turn(camera, say, apply, want).await;
     card(camera, say).await;
     failed
+}
+
+/// What a camera says of its battery (message 253), as one line of words the bridge reads:
+/// `percent=100 charge=none adapter=none low=0 mv=8272 ma=-238 temp=18`. None when there is no percentage.
+/// Words are kept to letters, numbers to digits: nothing else of the camera's text is passed on.
+pub fn battery_line(xml: &str) -> Option<String> {
+    let num = |name: &str| tag(xml, name)?.parse::<i32>().ok();
+    let word = |name: &str| tag(xml, name).filter(|v| !v.is_empty() && v.len() <= 24 && v.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("unknown");
+    let percent = num("batteryPercent").filter(|p| (0..=100).contains(p))?;
+    let mut out = format!("percent={} charge={} adapter={}", percent, word("chargeStatus"), word("adapterStatus"));
+    for (key, name) in [("low", "lowPower"), ("mv", "voltage"), ("ma", "current"), ("temp", "temperature")] {
+        if let Some(v) = num(name) {
+            out.push_str(&format!(" {}={}", key, v));
+        }
+    }
+    Some(out)
 }
 
 /// `setup`: a factory-fresh camera gets admin's password and the settings. The exit code.
@@ -1008,6 +1077,7 @@ mod tests {
                                       // stays as written, so it is then an hour off)
         dev_name: String,
         osd_name: String,
+        turn: Option<(String, String)>, // (mirror, flip); None: 26 is refused (400)
         date: String,
         lock: String,
         dst: Vec<(String, String)>,
@@ -1025,7 +1095,7 @@ mod tests {
 
     fn cam(password: &str, record: &str, ftp: &str, email: &str) -> Shared {
         let enable = [(81u32, record), (70, ftp), (217, email)].into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k, v.to_string())).collect();
-        Arc::new(Mutex::new(Cam { password: password.to_string(), enable, stuck: vec![], hangup: vec![], enc: Some(("15".to_string(), "512".to_string())), enc_only: vec![], nested: false, west: 28800, skew: 0, is_dst: false, keeps_zone: false, summer: false, dev_name: "Camera1".to_string(), osd_name: "Camera1".to_string(), date: "DMY".to_string(), lock: "1".to_string(), dst: DST_FACTORY.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), general: true, card_free: Some(690_421_760), on103: 200, card_stale: false, on59: Write59::Take, seen: vec![], logins: 0, wire: vec![] }))
+        Arc::new(Mutex::new(Cam { password: password.to_string(), enable, stuck: vec![], hangup: vec![], enc: Some(("15".to_string(), "512".to_string())), enc_only: vec![], nested: false, west: 28800, skew: 0, is_dst: false, keeps_zone: false, summer: false, dev_name: "Camera1".to_string(), osd_name: "Camera1".to_string(), turn: Some(("0".to_string(), "0".to_string())), date: "DMY".to_string(), lock: "1".to_string(), dst: DST_FACTORY.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), general: true, card_free: Some(690_421_760), on103: 200, card_stale: false, on59: Write59::Take, seen: vec![], logins: 0, wire: vec![] }))
     }
 
     fn md5_31(text: &str) -> String {
@@ -1103,6 +1173,10 @@ mod tests {
             "{XML}<body>\n<OsdDatetime version=\"1.1\">\n<channelId>0</channelId>\n<enable>1</enable>\n<language>English</language>\n</OsdDatetime>\n<OsdChannelName version=\"1.1\">\n<channelId>0</channelId>\n<name>{}</name>\n<enable>1</enable>\n<topLeftX>65536</topLeftX>\n<enWatermark>1</enWatermark>\n</OsdChannelName>\n</body>\n",
             cam.osd_name
         )
+    }
+
+    fn picture_xml(mirror: &str, flip: &str) -> String {
+        format!("{XML}<body>\n<VideoInput version=\"1.1\">\n<channelId>0</channelId>\n<bright>128</bright>\n</VideoInput>\n<InputAdvanceCfg version=\"1.1\">\n<channelId>0</channelId>\n<DayNight>\n<mode>color</mode>\n</DayNight>\n<mirror>{mirror}</mirror>\n<flip>{flip}</flip>\n<nr3d>\n<enable>1</enable>\n</nr3d>\n</InputAdvanceCfg>\n</body>\n")
     }
 
     fn enc_xml(frame: &str, kbit: &str) -> String {
@@ -1276,6 +1350,20 @@ mod tests {
                             }
                             _ => code(400),
                         },
+                        26 => match &cam.turn {
+                            Some((m, f)) => ok(picture_xml(m, f)),
+                            None => code(400),
+                        },
+                        25 => match (text_in(&payload, "InputAdvanceCfg", "mirror"), text_in(&payload, "InputAdvanceCfg", "flip")) {
+                            // the camera's own XML must come back whole
+                            (Some(m), Some(f)) if payload == picture_xml(&m, &f) => {
+                                if !cam.stuck.contains(&25) {
+                                    cam.turn = Some((m, f));
+                                }
+                                code(200)
+                            }
+                            _ => code(400),
+                        },
                         102 => match old_free.or(cam.card_free) {
                             Some(free) => ok(format!("{XML}<body>\n<HddInfoList version=\"1.1\">\n<HddInfo>\n<number>0</number>\n<capacity>476</capacity>\n<format>1</format>\n<mount>1</mount>\n<remainSize>0</remainSize>\n<capacityV2>511804833792</capacityV2>\n<remainSizeV2>{free}</remainSizeV2>\n</HddInfo>\n</HddInfoList>\n</body>\n")),
                             None => ok(format!("{XML}<body>\n<HddInfoList version=\"1.1\">\n</HddInfoList>\n</body>\n")),
@@ -1369,7 +1457,7 @@ mod tests {
 
         // every message that changes the camera
         fn writes(&self) -> Vec<u32> {
-            self.seen().into_iter().filter(|id| [59, 82, 71, 216, 57, 107, 105, 45, 103].contains(id)).collect()
+            self.seen().into_iter().filter(|id| [59, 82, 71, 216, 57, 107, 105, 45, 103, 25].contains(id)).collect()
         }
     }
 
@@ -1452,7 +1540,7 @@ mod tests {
         let said = rig.said();
         assert_eq!(code, EXIT_SETTINGS, "{}", said);
         assert!(said.contains("password_set verified=1") && said.contains("setting name=record read_failed=1 code=0"), "{}", said);
-        assert!(said.contains("settings_stopped why=no_answer") && said.contains("settings_incomplete failed=7") && said.contains("setting name=lockout unknown=1") && !said.contains("\ndone"), "{}", said);
+        assert!(said.contains("settings_stopped why=no_answer") && said.contains("settings_incomplete failed=8") && said.contains("setting name=lockout unknown=1") && !said.contains("\ndone"), "{}", said);
         assert!([70u32, 217, 56, 106, 104, 44, 102].iter().all(|id| !rig.seen().contains(id)), "{:?}", rig.seen());
         assert_eq!(rig.writes(), vec![59]);
         assert_eq!((rig.enable(81), rig.enable(70)), ("0".to_string(), "1".to_string()));
@@ -1559,7 +1647,7 @@ mod tests {
     }
 
     fn eastern() -> Want {
-        Want { name: Some("Front Gate 2".to_string()), west: Some(18000), dst_us: Some(true), date: Some("MDY".to_string()), now: Some(test_now) }
+        Want { name: Some("Front Gate 2".to_string()), west: Some(18000), dst_us: Some(true), date: Some("MDY".to_string()), now: Some(test_now), turned: None }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1675,6 +1763,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_picture_is_turned_in_the_camera_only_when_asked_and_read_back() {
+        let turned = |w: Option<bool>| Want { turned: w, ..Want::default() };
+        let rig = Rig::new(cam(GOOD, "1", "0", "0")).await;
+        assert_eq!(review(&*rig.dial(), &*rig.say(), "admin", GOOD, true, &turned(None)).await, EXIT_OK);
+        assert!(rig.said().contains("turn mirror=0 flip=0 wanted=asis changed=0"), "{:?}", rig.said());
+        assert_eq!(review(&*rig.dial(), &*rig.say(), "admin", GOOD, false, &turned(Some(true))).await, EXIT_OK);
+        assert!(!rig.seen().contains(&25), "a check writes nothing");
+        assert_eq!(review(&*rig.dial(), &*rig.say(), "admin", GOOD, true, &turned(Some(true))).await, EXIT_OK);
+        assert!(rig.said().contains("turn mirror=1 flip=1 wanted=180 changed=1"), "{:?}", rig.said());
+        assert_eq!(review(&*rig.dial(), &*rig.say(), "admin", GOOD, true, &turned(Some(false))).await, EXIT_OK);
+        assert!(rig.said().contains("turn mirror=0 flip=0 wanted=0 changed=1"), "{:?}", rig.said());
+        // one that says yes and does not turn is a failure; a model without the setting is not
+        rig.state.lock().unwrap().stuck.push(25);
+        assert_eq!(review(&*rig.dial(), &*rig.say(), "admin", GOOD, true, &turned(Some(true))).await, EXIT_SETTINGS);
+        assert!(rig.said().contains("turn write_failed=1 code=200 mirror=0 flip=0 wanted=180"), "{:?}", rig.said());
+        rig.state.lock().unwrap().turn = None;
+        assert_eq!(review(&*rig.dial(), &*rig.say(), "admin", GOOD, true, &turned(Some(true))).await, EXIT_OK);
+        assert_eq!(wants(&["turn=180".to_string()]).unwrap().turned, Some(true));
+        assert!(wants(&["turn=90".to_string()]).is_err());
+    }
+
+    #[test]
+    fn a_battery_is_one_line_of_plain_words() {
+        // a real camera's answer, running on its battery pack
+        let xml = format!("{XML}<body>\n<BatteryInfo version=\"1.1\">\n<channelId>0</channelId>\n<chargeStatus>none</chargeStatus>\n<adapterStatus>none</adapterStatus>\n<voltage>8272</voltage>\n<current>-238</current>\n<temperature>18</temperature>\n<batteryPercent>100</batteryPercent>\n<lowPower>0</lowPower>\n<batteryVersion>2</batteryVersion>\n</BatteryInfo>\n</body>");
+        assert_eq!(battery_line(&xml).unwrap(), "percent=100 charge=none adapter=none low=0 mv=8272 ma=-238 temp=18");
+        assert_eq!(battery_line("<batteryPercent>7</batteryPercent><chargeStatus>a b=1</chargeStatus>").unwrap(), "percent=7 charge=unknown adapter=unknown");
+        assert!(battery_line("<batteryPercent>101</batteryPercent>").is_none());
+        assert!(battery_line("<body></body>").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_card_is_formatted_only_by_its_own_job_and_proved_by_its_free_space() {
         let rig = Rig::new(cam(GOOD, "1", "0", "0")).await;
         assert_eq!(format_card(&*rig.dial(), &*rig.say(), "admin", GOOD).await, EXIT_OK, "{}", rig.said());
@@ -1722,8 +1842,8 @@ mod tests {
     fn the_words_after_a_job() {
         let w = |words: &[&str]| wants(&words.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(w(&[]), Ok(Want::default()));
-        assert_eq!(w(&["zone=18000", "name=Front Gate 2", "dst=us"]), Ok(Want { name: Some("Front Gate 2".to_string()), west: Some(18000), dst_us: Some(true), date: None, now: None }));
-        assert_eq!(w(&["dst=off", "zone=-19800", "date=mdy"]), Ok(Want { name: None, west: Some(-19800), dst_us: Some(false), date: Some("MDY".to_string()), now: None }));
+        assert_eq!(w(&["zone=18000", "name=Front Gate 2", "dst=us"]), Ok(Want { name: Some("Front Gate 2".to_string()), west: Some(18000), dst_us: Some(true), date: None, now: None, turned: None }));
+        assert_eq!(w(&["dst=off", "zone=-19800", "date=mdy"]), Ok(Want { name: None, west: Some(-19800), dst_us: Some(false), date: Some("MDY".to_string()), now: None, turned: None }));
         for bad in [
             vec!["admin"],
             vec!["zone=18001"],

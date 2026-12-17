@@ -20,6 +20,8 @@
 // 0x31 before each keyframe: the camera's clock at it). <from>/<to> are YYYYMMDDHHMMSS on the camera's clock.
 // 0x3f is a refusal. The camera sends one recording at a time.
 //
+// The battery (README "The battery"): "battery" gets one text frame, or 0x3f from a camera without one.
+//
 // Pan and tilt (README "Pan and tilt"): "ptz <left|right|up|down|leftUp|leftDown|rightUp|rightDown> <speed 1-64>"
 // starts the camera turning, "ptz stop" stops it; the answer is one text frame "ok" (or 0x3f). THE CAMERA TURNS
 // UNTIL IT IS TOLD TO STOP, so a turn is kept only while it is repeated: PTZ_KEEP_MS after the last "ptz <dir>"
@@ -43,6 +45,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
 const PING_SECS: u64 = 15; // an idle session with no request is dropped by the camera after about 30 s
+const MSG_BATTERY: u32 = 253;
 const PTZ_KEEP_MS: u64 = 1500; // a turn nobody repeats for this long is stopped by the helper
 const PTZ_SEND_SECS: u64 = 5; // one move or stop: the camera's answer (measured: well under a second)
 const PTZ_DIRS: [&str; 8] = ["left", "right", "up", "down", "leftUp", "leftDown", "rightUp", "rightDown"];
@@ -154,7 +157,7 @@ fn main() {
     let port: Option<u16> = args.get(2).and_then(|p| p.parse().ok());
     let job = args.get(2).map(|j| j.as_str()).filter(|j| ["setup", "settings", "check", "format-card"].contains(j));
     // A job's words after it: [user] (not for "setup": always admin, the only user a factory-fresh camera has),
-    // then name=<text> zone=<seconds west of UTC> dst=us|off date=mdy|dmy|ymd in any order (setup.rs `wants`).
+    // then name=<text> zone=<seconds west of UTC> dst=us|off date=mdy|dmy|ymd turn=180|0 in any order (setup.rs `wants`).
     let rest: &[String] = if args.len() > 3 { &args[3..] } else { &[] };
     let has_user = job.is_some() && job != Some("setup") && rest.first().is_some_and(|w| !w.contains('='));
     let want = if job.is_some() { setup::wants(&rest[usize::from(has_user)..]) } else { Ok(setup::Want::default()) };
@@ -169,8 +172,8 @@ fn main() {
             eprintln!("{}", why);
         }
         eprintln!("usage: printf '%s\\n' \"$PASSWORD\" | nvreo <UID> <port> [user]");
-        eprintln!("       printf '%s\\n' \"$NEW_PASSWORD\" | nvreo <UID> setup [name=<text>] [zone=<seconds west of UTC>] [dst=us|off] [date=mdy|dmy|ymd]");
-        eprintln!("       printf '%s\\n' \"$PASSWORD\" | nvreo <UID> settings|check [user] [name=...] [zone=...] [dst=...] [date=...]");
+        eprintln!("       printf '%s\\n' \"$NEW_PASSWORD\" | nvreo <UID> setup [name=<text>] [zone=<seconds west of UTC>] [dst=us|off] [date=mdy|dmy|ymd] [turn=180|0]");
+        eprintln!("       printf '%s\\n' \"$PASSWORD\" | nvreo <UID> settings|check [user] [name=...] [zone=...] [dst=...] [date=...] [turn=...]");
         eprintln!("       printf '%s\\n' \"$PASSWORD\" | nvreo <UID> format-card [user]      ERASES the camera's SD card");
         std::process::exit(2);
     }
@@ -259,6 +262,7 @@ async fn run(uid: String, port: u16, user: String, password: String) {
         log(t0, &format!("login_failed err={:?}", e));
         std::process::exit(1);
     }
+    log(t0, "asks battery"); // what this version answers beyond 0.5.0's words (an older one starts video for it)
     log(t0, "ready");
     let camera = Arc::new(camera);
     let uid = Arc::new(uid);
@@ -396,6 +400,16 @@ async fn ask(t0: Instant, n: u32, camera: &BcCamera, uid: &str, words: &[&str], 
                 Ok((200, Some(xml))) => match setup::clock_to_utc(&String::from_utf8_lossy(&xml)) {
                     Some((local, west)) => put(wr, 0x30, 0, format!("local={} west={}", local, west).as_bytes()).await,
                     None => put(wr, 0x3f, 0, b"code=200 no_clock").await,
+                },
+                Ok((code, _)) => put(wr, 0x3f, 0, format!("code={}", code).as_bytes()).await,
+                Err(e) => put(wr, 0x3f, 0, format!("error={:?}", e).as_bytes()).await,
+            };
+        }
+        ("battery", _) => {
+            match camera.raw_request(MSG_BATTERY, None).await {
+                Ok((200, Some(xml))) => match setup::battery_line(&String::from_utf8_lossy(&xml)) {
+                    Some(line) => put(wr, 0x30, 0, line.as_bytes()).await,
+                    None => put(wr, 0x3f, 0, b"code=200 no_battery").await,
                 },
                 Ok((code, _)) => put(wr, 0x3f, 0, format!("code={}", code).as_bytes()).await,
                 Err(e) => put(wr, 0x3f, 0, format!("error={:?}", e).as_bytes()).await,
@@ -562,7 +576,7 @@ async fn viewer(t0: Instant, n: u32, camera: Arc<BcCamera>, uid: Arc<String>, ca
     let _ = tokio::time::timeout(Duration::from_millis(300), rd.read_line(&mut line)).await;
     let words: Vec<&str> = line.split_whitespace().collect();
     match words.first().copied() {
-        Some("time") | Some("days") | Some("files") => return ask(t0, n, &camera, &uid, &words, &mut wr).await,
+        Some("time") | Some("battery") | Some("days") | Some("files") => return ask(t0, n, &camera, &uid, &words, &mut wr).await,
         Some("ptz") => return ptz(t0, n, &camera, &turning, &words, &mut wr).await,
         Some("play") => {
             // waits for the play before it to have stopped at the camera; a caller that hangs up meanwhile
